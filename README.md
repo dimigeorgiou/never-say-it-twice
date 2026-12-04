@@ -153,6 +153,16 @@ Hand-in check:
 - Blocking only applies to tools matched by the rule (`Write`/`Edit`/`Bash`); it will not invent hard blocks from low-confidence guesses.
 - Does not replace reading the codebase for facts that are obvious from source.
 
+## Troubleshooting
+
+### `SessionStart: … run-hook.cmd: No such file or directory`
+
+That message is **not** from Never Say It Twice. This plugin’s hooks are `bash "${CLAUDE_PLUGIN_ROOT}/hooks/*.sh"` only (see `solution/hooks/hooks.json`).
+
+On macOS/Linux installs that still show `run-hook.cmd`, check other enabled plugins — especially the synced **`learn`** plugin — whose `hooks/hooks.json` references `run-hook.cmd`. Disable or update that plugin; reinstalling Never Say It Twice alone will not remove that warning.
+
+After updating this repo, reinstall/refresh so Claude Code picks up the new plugin version in `solution/.claude-plugin/plugin.json`.
+
 ## License / challenge
 
 Built for the Proxify Agentic Engineering Hackathon 2026 — Never say it twice.

@@ -62,6 +62,81 @@ class TestCriterion1Remember(TmpProject):
         self.assertIn("Redis", d.description)
         self.assertIn("expensive", d.reason.lower())
 
+    def test_extract_decided_that_strips_that_and_remember_meta(self) -> None:
+        """Regression: 'We decided that … because … Remember this…' must not
+        keep leading 'that' or fold the remember-instruction into the reason.
+        """
+        prompt = (
+            "We decided that all Python tests in this project must use the "
+            "standard library unittest framework because we want to avoid "
+            "adding test dependencies. Remember this decision with its "
+            "reason and project scope."
+        )
+        extracted = nsit.extract_from_prompt(prompt, self.store.project_id())
+        self.assertEqual(len(extracted["decisions"]), 1)
+        d = extracted["decisions"][0]
+        self.assertFalse(
+            d.description.lower().startswith("that "),
+            msg=f"description should not start with 'that': {d.description!r}",
+        )
+        self.assertIn("unittest", d.description.lower())
+        self.assertIn("this project", d.description.lower())
+        self.assertEqual(d.scope, "project")
+        self.assertIn("avoid adding test dependencies", d.reason.lower())
+        self.assertNotIn("remember", d.reason.lower())
+        self.assertNotIn("remember", d.description.lower())
+        self.assertNotIn("project scope", d.reason.lower())
+
+    def test_upsert_does_not_duplicate_active_or_archived_equivalent(self) -> None:
+        """Same unittest decision must not be re-created when active or archived."""
+        prompt = (
+            "We decided that all Python tests in this project must use the "
+            "standard library unittest framework because we want to avoid "
+            "adding test dependencies. Remember this decision with its "
+            "reason and project scope."
+        )
+        # Dirty archived leftover (pre-normalization capture).
+        dirty_desc = (
+            "that all Python tests in this project must use the standard "
+            "library unittest framework"
+        )
+        dirty_reason = (
+            "we want to avoid adding test dependencies. Remember this "
+            "decision with its reason and project scope."
+        )
+        archived = nsit.Decision(
+            id="dec_archived_dirty",
+            description=dirty_desc,
+            reason=dirty_reason,
+            status="archived",
+            fingerprint=nsit.content_fingerprint(dirty_desc),
+            project_id=self.store.project_id(),
+        )
+        with self.store.with_lock():
+            self.store.save_decisions([archived])
+
+        first = nsit.extract_from_prompt(prompt, self.store.project_id())
+        c1 = nsit.upsert_extracted(self.store, first)
+        # Equivalent to archived after normalization → do not recreate.
+        self.assertEqual(c1["decisions"], 0)
+        self.assertEqual(len(self.store.load_decisions()), 1)
+        self.assertEqual(self.store.load_decisions()[0].status, "archived")
+
+        # Seed a clean active decision; repeat prompt must not duplicate.
+        clean = first["decisions"][0]
+        clean.id = "dec_clean_active"
+        clean.status = "active"
+        with self.store.with_lock():
+            self.store.save_decisions([archived, clean])
+        c2 = nsit.upsert_extracted(
+            self.store, nsit.extract_from_prompt(prompt, self.store.project_id())
+        )
+        self.assertEqual(c2["decisions"], 0)
+        actives = [d for d in self.store.load_decisions() if d.status == "active"]
+        self.assertEqual(len(actives), 1)
+        self.assertEqual(actives[0].id, "dec_clean_active")
+        self.assertNotIn("remember", actives[0].reason.lower())
+
 
 class TestCriterion2Expiration(TmpProject):
     def test_rule_expires_when_file_exists(self) -> None:
@@ -305,6 +380,24 @@ class TestHooksSmoke(TmpProject):
         statuses = [r.status for r in self.store.load_rules()]
         self.assertIn("superseded", statuses)
         self.assertIn("active", statuses)
+
+    def test_hooks_json_uses_bash_sh_not_run_hook_cmd(self) -> None:
+        """SessionStart run-hook.cmd failures come from other plugins (e.g. learn).
+        This plugin must only invoke its own bash .sh hooks.
+        """
+        hooks_path = ROOT / "hooks" / "hooks.json"
+        data = json.loads(hooks_path.read_text(encoding="utf-8"))
+        commands = []
+        for event_hooks in data.get("hooks", {}).values():
+            for entry in event_hooks:
+                for hook in entry.get("hooks", []):
+                    commands.append(hook.get("command", ""))
+        self.assertTrue(commands)
+        for cmd in commands:
+            self.assertNotIn("run-hook.cmd", cmd)
+            self.assertIn("CLAUDE_PLUGIN_ROOT", cmd)
+            self.assertIn(".sh", cmd)
+            self.assertTrue(cmd.strip().startswith("bash "), cmd)
 
 
 if __name__ == "__main__":

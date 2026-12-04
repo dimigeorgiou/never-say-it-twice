@@ -607,13 +607,53 @@ def _prefer_rule(a: Rule, b: Rule) -> Rule:
 # ---------------------------------------------------------------------------
 
 DECISION_PATTERNS = [
+    # Optional "to" / "that" after decided|agreed (e.g. "We decided that …").
     re.compile(
-        r"(?i)\b(?:we\s+)?(?:decided|agreed)\s+(?:to\s+)?(.+?)(?:\s+because\s+(.+))?$"
+        r"(?i)\b(?:we\s+)?(?:decided|agreed)\s+(?:(?:to|that)\s+)?(.+?)(?:\s+because\s+(.+))?$"
     ),
     re.compile(r"(?i)^remember(?:\s+this)?[:\s]+(.+)$"),
     re.compile(r"(?i)\bfrom now on[,:]?\s+(?:always\s+)?(.+)$"),
     re.compile(r"(?i)\b(?:please\s+)?(?:always|never)\s+(.+)$"),
 ]
+
+# Meta follow-ups that ask the agent to store memory — not part of the decision/reason.
+_REMEMBER_META_RE = re.compile(
+    r"(?is)(?:^|[.!?]\s*|;|,)\s*remember\s+this(?:\s+decision)?\b.*$"
+)
+_LEADING_THAT_RE = re.compile(r"(?i)^that\s+")
+_DECIDED_PREFIX_RE = re.compile(r"(?i)^(?:we\s+)?(?:decided|agreed)\s+(?:(?:to|that)\s+)?")
+
+
+def _strip_remember_meta(text: str) -> str:
+    """Remove trailing 'Remember this…' instructions from decision/reason text."""
+    cleaned = _REMEMBER_META_RE.sub("", text or "").strip()
+    return cleaned.strip(" .;,\"'")
+
+
+def _normalize_decision_parts(desc: str, reason: str) -> tuple[str, str]:
+    """Clean extracted decision description + reason without inventing content."""
+    desc = _strip_remember_meta(desc)
+    reason = _strip_remember_meta(reason)
+    desc = _LEADING_THAT_RE.sub("", desc).strip().rstrip(" .")
+    reason = reason.strip().rstrip(" .")
+    # Capitalize first letter for readability when we stripped a leading "that".
+    if desc and desc[0].islower():
+        desc = desc[0].upper() + desc[1:]
+    return desc, reason
+
+
+def _infer_decision_scope(desc: str, reason: str, evidence: str) -> str:
+    """Map explicit project-scope wording to Decision.scope (default project)."""
+    blob = f"{desc} {reason} {evidence}".lower()
+    if re.search(r"\bin this project\b|\bproject scope\b|\bproject-wide\b", blob):
+        return "project"
+    return "project"
+
+
+def decision_equiv_key(description: str, reason: str = "") -> str:
+    """Stable equivalence key after stripping remember-meta / leading 'that'."""
+    desc, _ = _normalize_decision_parts(description or "", reason or "")
+    return content_fingerprint(desc) if desc else ""
 
 RULE_PATTERNS = [
     re.compile(r"(?i)\bdo not\s+(?:modify|change|edit|touch)\s+(.+?)(?:\s+until\s+(.+))?$"),
@@ -654,19 +694,22 @@ def extract_from_prompt(prompt: str, project_id: str) -> Dict[str, List[Any]]:
                 reason = ""
                 if m.lastindex and m.lastindex >= 2 and m.group(2):
                     reason = m.group(2).strip().rstrip(".")
-                # "because" elsewhere
+                # "because" elsewhere (same line / after meta strip)
                 if not reason and " because " in low:
                     parts = re.split(r"(?i)\sbecause\s+", line, maxsplit=1)
                     if len(parts) == 2:
-                        desc = re.sub(
-                            r"(?i)^(?:we\s+)?(?:decided|agreed)\s+(?:to\s+)?", "", parts[0]
-                        ).strip()
+                        desc = _DECIDED_PREFIX_RE.sub("", parts[0]).strip()
                         reason = parts[1].strip().rstrip(".")
+                desc, reason = _normalize_decision_parts(desc, reason)
                 if len(desc) < 8:
+                    continue
+                # Bare "Remember this: …" is a capture cue, not a decision body.
+                if re.match(r"(?i)^remember\b", desc):
                     continue
                 conf = "high"
                 if low.startswith("maybe") or "might" in low or "perhaps" in low:
                     conf = "low"
+                evidence = line[:400]
                 d = Decision(
                     id=new_id("dec"),
                     description=desc,
@@ -674,9 +717,10 @@ def extract_from_prompt(prompt: str, project_id: str) -> Dict[str, List[Any]]:
                     author="developer",
                     source="user_prompt",
                     project_id=project_id,
+                    scope=_infer_decision_scope(desc, reason, evidence),
                     confidence=conf,
                     kind="explicit",
-                    evidence=line[:400],
+                    evidence=evidence,
                     fingerprint=content_fingerprint(desc),
                 )
                 found["decisions"].append(d)
@@ -992,28 +1036,43 @@ def upsert_extracted(store: MemoryStore, extracted: Dict[str, List[Any]]) -> Dic
     with store.with_lock():
         if extracted.get("decisions"):
             decisions = store.load_decisions()
-            fps = {d.fingerprint for d in decisions if d.status == "active"}
+            # Match against ALL statuses (active/archived/superseded) using
+            # stored fingerprints AND normalized equivalence keys so a dirty
+            # archived entry blocks recreating the cleaned form.
+            known: set[str] = set()
+            for existing in decisions:
+                if existing.fingerprint:
+                    known.add(existing.fingerprint)
+                key = decision_equiv_key(existing.description, existing.reason)
+                if key:
+                    known.add(key)
             for d in extracted["decisions"]:
                 assert isinstance(d, Decision)
                 if d.confidence == "low":
                     continue
-                if d.fingerprint in fps:
+                desc, reason = _normalize_decision_parts(d.description, d.reason)
+                d.description, d.reason = desc, reason
+                d.fingerprint = content_fingerprint(desc) if desc else d.fingerprint
+                keys = {k for k in (d.fingerprint, decision_equiv_key(desc, reason)) if k}
+                if keys & known:
                     continue
                 d.project_id = store.project_id()
                 decisions.append(d)
-                fps.add(d.fingerprint)
+                known |= keys
                 counts["decisions"] += 1
             store.save_decisions(decisions)
 
         if extracted.get("rules"):
             rules = store.load_rules()
-            fps = {r.fingerprint for r in rules if r.status == "active"}
+            # Dedup across statuses; still allow upgrading active remind→block.
+            known_rules: set[str] = {
+                r.fingerprint for r in rules if r.fingerprint
+            }
             for r in extracted["rules"]:
                 assert isinstance(r, Rule)
                 if r.confidence == "low":
                     continue
-                if r.fingerprint in fps:
-                    # If new one wants block, upgrade
+                if r.fingerprint in known_rules:
                     for existing in rules:
                         if existing.fingerprint == r.fingerprint and existing.status == "active":
                             if r.enforcement == "block" and existing.enforcement != "block":
@@ -1025,7 +1084,8 @@ def upsert_extracted(store: MemoryStore, extracted: Dict[str, List[Any]]) -> Dic
                                 counts["rules"] += 1
                     continue
                 rules.append(r)
-                fps.add(r.fingerprint)
+                if r.fingerprint:
+                    known_rules.add(r.fingerprint)
                 counts["rules"] += 1
             store.save_rules(rules)
 
