@@ -1,11 +1,11 @@
 {
   "name": "never-say-it-twice",
-  "owner": { "name": "Your name" },
+  "owner": { "name": "dimitriosgeorgiou" },
   "plugins": [
     {
       "name": "never-say-it-twice",
       "source": "./solution",
-      "description": "My entry for the Never say it twice challenge."
+      "description": "Project memory that remembers decisions, expires stale rules, scopes knowledge, learns from failures, consolidates instructions, and blocks repeated violations."
     }
   ]
 }

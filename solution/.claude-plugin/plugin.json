@@ -1,5 +1,8 @@
 {
   "name": "never-say-it-twice",
-  "version": "0.1.0",
-  "description": "My entry for the Never say it twice challenge."
+  "version": "1.0.0",
+  "description": "Learns project decisions, scoped rules, and verified fixes across Claude Code sessions — with lifecycle, consolidation, and deterministic PreToolUse enforcement.",
+  "author": {
+    "name": "Proxify Hackathon Entrant"
+  }
 }
