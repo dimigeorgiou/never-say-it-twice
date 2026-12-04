@@ -9,9 +9,10 @@ The next session should be measurably better than the last — without the devel
 Publish this repo to **your** public GitHub account first (not the Proxify starter remote). Then, in Claude Code:
 
 ```text
-/plugin marketplace add <your-github-user>/<your-repo>
+/plugin marketplace add dimigeorgiou/never-say-it-twice
 /plugin install never-say-it-twice@never-say-it-twice
 ```
+
 
 Or try on another project without your personal Claude setup:
 
