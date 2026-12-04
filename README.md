@@ -6,10 +6,10 @@ The next session should be measurably better than the last — without the devel
 
 ## Install
 
-From this repository (marketplace style):
+Publish this repo to **your** public GitHub account first (not the Proxify starter remote). Then, in Claude Code:
 
 ```text
-/plugin marketplace add <owner>/<repo>
+/plugin marketplace add <your-github-user>/<your-repo>
 /plugin install never-say-it-twice@never-say-it-twice
 ```
 
@@ -26,6 +26,8 @@ claude --plugin-dir /full/path/to/this-repo/solution
 ```
 
 Requirements: macOS or Linux, Python 3, Claude Code. **No extra pip packages.**
+
+Submission helpers: `solution/DEMO-SCRIPT.md`, `solution/SUBMISSION-CHECKLIST.md`.
 
 ## What it does (six jobs)
 
