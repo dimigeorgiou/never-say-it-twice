@@ -1319,24 +1319,22 @@ def handle_pre_compact(payload: Dict[str, Any]) -> None:
 
 
 def handle_stop(payload: Dict[str, Any]) -> None:
+    """Consolidate memory as a Stop side effect without continuing the turn.
+
+    Claude Code Stop hooks: omit ``decision`` to allow stop. Returning
+    ``hookSpecificOutput.additionalContext`` (or ``decision: "block"`` / exit 2)
+    continues the conversation so Claude can act — which re-fires Stop and can
+    loop. See https://code.claude.com/docs/en/hooks (Stop decision control).
+    """
     cwd = payload.get("cwd") or os.getcwd()
     root = find_project_root(cwd)
     store = MemoryStore(root)
     store.ensure()
-    report = consolidate(store)
+    # Side effects only — never emit continue/block feedback on Stop.
+    consolidate(store)
     promote_repeated_failures(store)
     update_claude_md_pointer(store)
-    emit(
-        {
-            "hookSpecificOutput": {
-                "hookEventName": "Stop",
-                "additionalContext": (
-                    f"[nsit] Session memory consolidated: {json.dumps(report)}. "
-                    f"Active store: {store.dir}"
-                ),
-            }
-        }
-    )
+    # Intentionally no stdout JSON: empty output lets Claude stop.
 
 
 # ---------------------------------------------------------------------------

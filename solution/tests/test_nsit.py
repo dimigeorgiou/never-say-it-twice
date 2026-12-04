@@ -253,6 +253,59 @@ class TestHooksSmoke(TmpProject):
         ctx = out["hookSpecificOutput"]["additionalContext"]
         self.assertIn("PostgreSQL", ctx)
 
+    def test_stop_hook_does_not_emit_continue_feedback(self) -> None:
+        """Regression: Stop must not return additionalContext/decision=block.
+
+        Claude Code continues the turn when Stop returns
+        hookSpecificOutput.additionalContext (or decision block / exit 2),
+        which re-fires Stop and can loop. Consolidation must still run.
+        """
+        import io
+        from contextlib import redirect_stdout
+
+        fp = nsit.content_fingerprint("Use Vitest for frontend tests")
+        with self.store.with_lock():
+            self.store.save_rules(
+                [
+                    nsit.Rule(
+                        id=nsit.new_id("rule"),
+                        instruction="Use Vitest for frontend tests",
+                        fingerprint=fp,
+                    ),
+                    nsit.Rule(
+                        id=nsit.new_id("rule"),
+                        instruction="Use Vitest for frontend tests",
+                        fingerprint=fp,
+                    ),
+                ]
+            )
+
+        for active in (False, True):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                nsit.handle_stop(
+                    {
+                        "cwd": str(self.tmp),
+                        "hook_event_name": "Stop",
+                        "stop_hook_active": active,
+                    }
+                )
+            raw = buf.getvalue().strip()
+            self.assertEqual(
+                raw,
+                "",
+                msg=f"Stop stdout must be empty to avoid continue loop; got: {raw!r}",
+            )
+            if raw:
+                data = json.loads(raw)
+                self.assertNotEqual(data.get("decision"), "block")
+                hso = data.get("hookSpecificOutput") or {}
+                self.assertFalse(hso.get("additionalContext"))
+
+        statuses = [r.status for r in self.store.load_rules()]
+        self.assertIn("superseded", statuses)
+        self.assertIn("active", statuses)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
