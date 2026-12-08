@@ -146,10 +146,29 @@ Hand-in check:
 6. Fail `npm test` in a pnpm repo → next attempt should surface `pnpm test`.
 7. `/memory-audit` → show clean active set.
 
+## Release notes
+
+### 1.0.2
+
+Auto-capture (`UserPromptSubmit` / `extract_from_prompt`) is more careful about what becomes durable memory:
+
+- Temporary session/audit cues (`READ-ONLY`, `Wait for approval`, `Do not edit any files`, `until the audit is complete`, do-not-stage/commit/push) are not stored as project rules.
+- `Always` / `Never` polarity is preserved in decision and rule text.
+- Mixed durable + temporary sentences on one line are split so the durable clause can still be captured.
+- Path freezes such as `Do not modify legacy/checkout until …` remain blocking rules; `until code review` / `until design review` stay durable (not treated as session “review” noise).
+- `Remember this: <body>` still creates a decision; meta-only `Remember this decision …` does not.
+
+Covered by `./solution/tests/run.sh` (30 tests). Plugin version: `solution/.claude-plugin/plugin.json` → **1.0.2**.
+
+### 1.0.1
+
+Decision deduplication / remember-meta cleanup and hook-owner fixes (see `.worklog/`).
+
 ## Limitations
 
 - Natural-language extraction is heuristic (high-precision patterns). Ambiguous chat should use `/memory-remember` or the skill.
-- Expiration based on git merge is conservative (`review` until a marker file exists).
+- Clause splitting uses sentence punctuation; abbreviations with a period + space (e.g. `e.g. `) can truncate a reason mid-phrase.
+- Expiration based on git merge is conservative (`review` until a marker file exists); merge-style until-clauses share a generic marker path.
 - Blocking only applies to tools matched by the rule (`Write`/`Edit`/`Bash`); it will not invent hard blocks from low-confidence guesses.
 - Does not replace reading the codebase for facts that are obvious from source.
 

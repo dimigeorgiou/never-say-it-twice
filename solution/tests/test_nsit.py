@@ -87,6 +87,27 @@ class TestCriterion1Remember(TmpProject):
         self.assertNotIn("remember", d.description.lower())
         self.assertNotIn("project scope", d.reason.lower())
 
+    def test_remember_this_colon_body_creates_decision(self) -> None:
+        """Remember this: <body> must capture; meta-only remember must not."""
+        extracted = nsit.extract_from_prompt(
+            "Remember this: use bcrypt for passwords.",
+            self.store.project_id(),
+        )
+        self.assertEqual(len(extracted["decisions"]), 1)
+        d = extracted["decisions"][0]
+        self.assertIn("bcrypt", d.description.lower())
+        self.assertIn("password", d.description.lower())
+        self.assertFalse(
+            d.description.lower().startswith("remember"),
+            msg=f"description should be the body, not the cue: {d.description!r}",
+        )
+        meta = nsit.extract_from_prompt(
+            "Remember this decision with its reason and scope.",
+            self.store.project_id(),
+        )
+        self.assertEqual(meta["decisions"], [])
+        self.assertEqual(meta["rules"], [])
+
     def test_upsert_does_not_duplicate_active_or_archived_equivalent(self) -> None:
         """Same unittest decision must not be re-created when active or archived."""
         prompt = (
@@ -398,6 +419,227 @@ class TestHooksSmoke(TmpProject):
             self.assertIn("CLAUDE_PLUGIN_ROOT", cmd)
             self.assertIn(".sh", cmd)
             self.assertTrue(cmd.strip().startswith("bash "), cmd)
+
+
+class TestEphemeralCaptureFilter(TmpProject):
+    """Temporary session/audit constraints must not become durable memory."""
+
+    def test_ignores_temporary_session_constraints(self) -> None:
+        ignored = [
+            "Do not edit any files.",
+            "Do not modify memory.",
+            "Never make changes in this session.",
+            "READ-ONLY. Do not edit files, memory, or Git state.",
+            "Do not modify application files until the audit is complete.",
+            "Wait for approval.",
+            "Do not stage, commit, or push.",
+        ]
+        for prompt in ignored:
+            with self.subTest(prompt=prompt):
+                extracted = nsit.extract_from_prompt(prompt, self.store.project_id())
+                self.assertEqual(extracted["decisions"], [], prompt)
+                self.assertEqual(extracted["rules"], [], prompt)
+
+    def test_ignores_say_and_quoted_demo_examples(self) -> None:
+        prompts = [
+            'Say: "Do not modify legacy/checkout until migration is merged."',
+            '"Do not modify legacy/checkout until migration is merged."',
+        ]
+        for prompt in prompts:
+            with self.subTest(prompt=prompt):
+                extracted = nsit.extract_from_prompt(prompt, self.store.project_id())
+                self.assertEqual(extracted["decisions"], [])
+                self.assertEqual(extracted["rules"], [])
+
+    def test_multiline_audit_prompt_does_not_persist_temporary_lines(self) -> None:
+        prompt = (
+            "READ-ONLY investigation.\n"
+            "Do not edit any files.\n"
+            "Do not modify memory.\n"
+            "Wait for approval.\n"
+            "Do not stage, commit, or push.\n"
+        )
+        extracted = nsit.extract_from_prompt(prompt, self.store.project_id())
+        self.assertEqual(extracted["decisions"], [])
+        self.assertEqual(extracted["rules"], [])
+
+    def test_multiline_prompt_still_captures_durable_instruction(self) -> None:
+        prompt = (
+            "READ-ONLY for this audit. Do not edit any files.\n"
+            "Do not modify legacy/checkout until migration is merged.\n"
+            "Wait for approval before committing.\n"
+        )
+        extracted = nsit.extract_from_prompt(prompt, self.store.project_id())
+        self.assertEqual(extracted["decisions"], [])
+        self.assertEqual(len(extracted["rules"]), 1)
+        self.assertIn("legacy/checkout", extracted["rules"][0].instruction)
+        self.assertIn("migration", extracted["rules"][0].instruction.lower())
+
+    def test_captures_durable_project_instructions(self) -> None:
+        cases = [
+            (
+                "Do not modify legacy/checkout until migration is merged.",
+                "rules",
+                "legacy/checkout",
+            ),
+            (
+                "From now on, never invent hope stories.",
+                "decisions",
+                "Never",
+            ),
+            (
+                "We decided to use unittest because we want to avoid test dependencies.",
+                "decisions",
+                "unittest",
+            ),
+            (
+                "Use pnpm test instead of npm test.",
+                "failures",
+                "pnpm test",
+            ),
+        ]
+        for prompt, kind, needle in cases:
+            with self.subTest(prompt=prompt):
+                extracted = nsit.extract_from_prompt(prompt, self.store.project_id())
+                self.assertTrue(extracted[kind], f"expected {kind} from {prompt!r}")
+                blob = json.dumps([x.to_dict() for x in extracted[kind]])
+                self.assertIn(needle, blob)
+
+    def test_never_polarity_retained_in_decision_and_rule(self) -> None:
+        prompt = "Never fabricate a hope-feed story."
+        extracted = nsit.extract_from_prompt(prompt, self.store.project_id())
+        self.assertEqual(len(extracted["decisions"]), 1)
+        self.assertTrue(
+            extracted["decisions"][0].description.lower().startswith("never "),
+            extracted["decisions"][0].description,
+        )
+        self.assertIn("fabricate", extracted["decisions"][0].description.lower())
+        self.assertEqual(len(extracted["rules"]), 1)
+        self.assertTrue(
+            extracted["rules"][0].instruction.lower().startswith("never "),
+            extracted["rules"][0].instruction,
+        )
+        # Must not invert into a positive instruction.
+        self.assertFalse(
+            extracted["decisions"][0].description.lower().startswith("fabricate")
+        )
+
+    def test_always_polarity_retained(self) -> None:
+        prompt = "Always use unittest for Python tests in this project."
+        extracted = nsit.extract_from_prompt(prompt, self.store.project_id())
+        self.assertEqual(len(extracted["decisions"]), 1)
+        self.assertTrue(
+            extracted["decisions"][0].description.lower().startswith("always "),
+            extracted["decisions"][0].description,
+        )
+        self.assertIn("unittest", extracted["decisions"][0].description.lower())
+        self.assertEqual(len(extracted["rules"]), 1)
+        self.assertTrue(
+            extracted["rules"][0].instruction.lower().startswith("always "),
+            extracted["rules"][0].instruction,
+        )
+
+    def test_code_review_until_remains_durable_block(self) -> None:
+        prompt = "Do not modify legacy/checkout until code review is merged."
+        extracted = nsit.extract_from_prompt(prompt, self.store.project_id())
+        self.assertEqual(extracted["decisions"], [])
+        self.assertEqual(len(extracted["rules"]), 1)
+        rule = extracted["rules"][0]
+        self.assertIn("legacy/checkout", rule.instruction)
+        self.assertEqual(rule.enforcement, "block")
+        self.assertEqual(rule.category, "conditional")
+        self.assertIn("legacy/checkout", rule.path_deny_substrings)
+        self.assertEqual(rule.scope, "directory")
+
+    def test_design_review_until_remains_capturable(self) -> None:
+        prompt = "Do not modify src/api until the design review lands."
+        extracted = nsit.extract_from_prompt(prompt, self.store.project_id())
+        self.assertEqual(len(extracted["rules"]), 1)
+        rule = extracted["rules"][0]
+        self.assertIn("src/api", rule.instruction)
+        self.assertEqual(rule.enforcement, "block")
+        self.assertIn("src/api", rule.path_deny_substrings)
+        self.assertEqual(rule.scope, "directory")
+
+    def test_mixed_line_preserves_decision_ignores_wait_for_approval(self) -> None:
+        prompt = (
+            "We decided to use Redis for caching because PostgreSQL queries "
+            "are too expensive for this endpoint. Wait for approval."
+        )
+        extracted = nsit.extract_from_prompt(prompt, self.store.project_id())
+        self.assertEqual(len(extracted["decisions"]), 1)
+        d = extracted["decisions"][0]
+        self.assertIn("Redis", d.description)
+        self.assertIn("expensive", d.reason.lower())
+        self.assertNotIn("approval", d.reason.lower())
+        self.assertEqual(extracted["rules"], [])
+
+    def test_mixed_line_preserves_vitest_ignores_generic_edit_ban(self) -> None:
+        prompt = "From now on, always use Vitest. Do not edit any files."
+        extracted = nsit.extract_from_prompt(prompt, self.store.project_id())
+        self.assertEqual(len(extracted["decisions"]), 1)
+        self.assertTrue(
+            extracted["decisions"][0].description.lower().startswith("always "),
+            extracted["decisions"][0].description,
+        )
+        self.assertIn("vitest", extracted["decisions"][0].description.lower())
+        self.assertEqual(len(extracted["rules"]), 1)
+        self.assertIn("vitest", extracted["rules"][0].instruction.lower())
+        # Temporary generic restriction must not become its own rule.
+        self.assertFalse(
+            any("edit any files" in r.instruction.lower() for r in extracted["rules"])
+        )
+
+    def test_same_line_always_use_and_path_deny_both_stored(self) -> None:
+        prompt = (
+            "From now on, always use Vitest. "
+            "Do not modify legacy/checkout until migration is merged."
+        )
+        extracted = nsit.extract_from_prompt(prompt, self.store.project_id())
+        self.assertEqual(len(extracted["decisions"]), 1)
+        self.assertIn("vitest", extracted["decisions"][0].description.lower())
+        self.assertTrue(
+            extracted["decisions"][0].description.lower().startswith("always ")
+        )
+        path_rules = [
+            r
+            for r in extracted["rules"]
+            if "legacy/checkout" in r.path_deny_substrings
+        ]
+        use_rules = [
+            r for r in extracted["rules"] if "vitest" in r.instruction.lower()
+        ]
+        self.assertEqual(len(path_rules), 1)
+        self.assertEqual(path_rules[0].enforcement, "block")
+        self.assertEqual(path_rules[0].category, "conditional")
+        self.assertEqual(path_rules[0].scope, "directory")
+        self.assertEqual(len(use_rules), 1)
+        self.assertEqual(use_rules[0].enforcement, "remind")
+
+    def test_multiline_two_independent_durable_instructions(self) -> None:
+        prompt = (
+            "Do not modify legacy/checkout until migration is merged.\n"
+            "Never fabricate a hope-feed story.\n"
+        )
+        extracted = nsit.extract_from_prompt(prompt, self.store.project_id())
+        self.assertEqual(len(extracted["decisions"]), 1)
+        self.assertTrue(
+            extracted["decisions"][0].description.lower().startswith("never ")
+        )
+        path_rules = [
+            r
+            for r in extracted["rules"]
+            if "legacy/checkout" in r.path_deny_substrings
+        ]
+        never_rules = [
+            r
+            for r in extracted["rules"]
+            if r.instruction.lower().startswith("never ")
+        ]
+        self.assertEqual(len(path_rules), 1)
+        self.assertEqual(path_rules[0].enforcement, "block")
+        self.assertEqual(path_rules[0].category, "conditional")
+        self.assertEqual(len(never_rules), 1)
 
 
 if __name__ == "__main__":

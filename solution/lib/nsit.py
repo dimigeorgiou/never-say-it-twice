@@ -612,8 +612,9 @@ DECISION_PATTERNS = [
         r"(?i)\b(?:we\s+)?(?:decided|agreed)\s+(?:(?:to|that)\s+)?(.+?)(?:\s+because\s+(.+))?$"
     ),
     re.compile(r"(?i)^remember(?:\s+this)?[:\s]+(.+)$"),
-    re.compile(r"(?i)\bfrom now on[,:]?\s+(?:always\s+)?(.+)$"),
-    re.compile(r"(?i)\b(?:please\s+)?(?:always|never)\s+(.+)$"),
+    # Capture polarity inside the body so "always"/"never" are not dropped.
+    re.compile(r"(?i)\bfrom now on[,:]?\s+((?:always\s+|never\s+)?.+)$"),
+    re.compile(r"(?i)\b(?:please\s+)?((?:always|never)\s+.+)$"),
 ]
 
 # Meta follow-ups that ask the agent to store memory — not part of the decision/reason.
@@ -622,6 +623,37 @@ _REMEMBER_META_RE = re.compile(
 )
 _LEADING_THAT_RE = re.compile(r"(?i)^that\s+")
 _DECIDED_PREFIX_RE = re.compile(r"(?i)^(?:we\s+)?(?:decided|agreed)\s+(?:(?:to|that)\s+)?")
+
+# Session/audit constraints that must not become durable project memory.
+# Note: do NOT treat bare "review" / "code review" as ephemeral — those are
+# common durable project gates (e.g. until code review is merged).
+_EPHEMERAL_CUE_RE = re.compile(
+    r"(?i)("
+    r"\bduring this (?:audit|session|investigation|review|turn)\b|"
+    r"\bin this session\b|"
+    r"\bfor (?:this|the) (?:audit|session|task|investigation|prompt)\b|"
+    r"\bfor (?:this|the) review\b|"
+    r"\bread[- ]only\b|"
+    r"\bwait for (?:my )?approval\b|"
+    r"\bdo not (?:stage|commit|push)\b|"
+    r"\bnever (?:stage|commit|push)\b|"
+    r"\buntil (?:the |this )?(?:audit|session|investigation)"
+    r"(?:\s+is)?\s+(?:complete|done|finished)\b|"
+    r"\buntil the audit\b|"
+    r"\bnever make changes\b"
+    r")"
+)
+_BARE_RESTRICT_TARGET_RE = re.compile(
+    r"(?i)^(?:any\s+)?files?\b|"
+    r"^memory\b|"
+    r"^\.nsit\b|"
+    r"^git(?:\s+state)?\b|"
+    r"^anything\b|"
+    r"^changes\b|"
+    r"^application files?\b"
+)
+_PATHISH_RE = re.compile(r"(?:[\w.-]+/)+[\w.-]+")
+_USE_FOR_RULE_RE = re.compile(r"(?i)\buse\s+(\S+)\s+for\s+(.+)$")
 
 
 def _strip_remember_meta(text: str) -> str:
@@ -655,11 +687,70 @@ def decision_equiv_key(description: str, reason: str = "") -> str:
     desc, _ = _normalize_decision_parts(description or "", reason or "")
     return content_fingerprint(desc) if desc else ""
 
+
+def _is_example_or_quoted_demo(line: str) -> bool:
+    """True for demonstration lines (Say: …) or a fully quoted example string."""
+    s = (line or "").strip()
+    if not s:
+        return False
+    if re.match(r"(?i)^say\s*:", s):
+        return True
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'":
+        return True
+    return False
+
+
+def _split_instruction_clauses(line: str) -> List[str]:
+    """Split mixed durable/temporary sentences so one cue cannot veto the other."""
+    s = (line or "").strip()
+    if not s:
+        return []
+    parts = re.split(r"(?<=[.!?])\s+|\s*;\s+", s)
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _until_is_ephemeral(until: str) -> bool:
+    """True only for session/audit-scoped until clauses — not code/design review."""
+    u = (until or "").strip().lower()
+    if not u:
+        return False
+    # Durable project gates that happen to contain the word "review".
+    if re.search(r"\b(?:code|design|peer|pr|pull[-\s]?request)\s+review\b", u):
+        return False
+    if re.search(r"\b(?:the |this )?(?:audit|session|investigation)\b", u):
+        return True
+    if re.search(r"\bthis (?:task|prompt)\b", u):
+        return True
+    return False
+
+
+def _is_ephemeral_constraint(clause: str) -> bool:
+    """True for temporary session/audit constraints — do not persist as memory."""
+    s = (clause or "").strip()
+    if not s:
+        return False
+    if _EPHEMERAL_CUE_RE.search(s):
+        return True
+    m = re.search(
+        r"(?i)\bdo not\s+(?:modify|change|edit|touch)\s+(.+?)(?:\s+until\s+(.+))?$",
+        s,
+    )
+    if m:
+        target = (m.group(1) or "").strip().rstrip(".")
+        until = (m.group(2) or "").strip() if m.lastindex and m.lastindex >= 2 else ""
+        if _until_is_ephemeral(until):
+            return True
+        if not until and _BARE_RESTRICT_TARGET_RE.search(target):
+            if not _PATHISH_RE.search(target):
+                return True
+    return False
+
+
 RULE_PATTERNS = [
     re.compile(r"(?i)\bdo not\s+(?:modify|change|edit|touch)\s+(.+?)(?:\s+until\s+(.+))?$"),
     re.compile(r"(?i)\bleave\s+(.+?)\s+alone\s+until\s+(.+)$"),
     re.compile(r"(?i)\bnever\s+(?:run|use|commit|push)\s+(.+)$"),
-    re.compile(r"(?i)\buse\s+(\S+)\s+for\s+(.+)$"),
+    _USE_FOR_RULE_RE,
 ]
 
 CORRECTION_PATTERNS = [
@@ -669,47 +760,43 @@ CORRECTION_PATTERNS = [
 ]
 
 
-def extract_from_prompt(prompt: str, project_id: str) -> Dict[str, List[Any]]:
-    """Heuristic high-confidence extraction. Never invent authors/reasons."""
-    text = redact_text(prompt.strip())
-    found: Dict[str, List[Any]] = {"decisions": [], "rules": [], "failures": []}
-    if not text or contains_secret(prompt) and "[REDACTED" not in text:
-        # still allow redacted
-        pass
+def _extract_from_clause(
+    clause: str, project_id: str, found: Dict[str, List[Any]]
+) -> None:
+    """Extract decisions/rules/failures from one clause (not a whole mixed line)."""
+    if _is_example_or_quoted_demo(clause):
+        return
+    # Meta-only "Remember this decision …" — keep "Remember this: <body>".
+    if re.match(r"(?i)^remember\s+this\s+decision\b", clause.strip()):
+        return
+    ephemeral = _is_ephemeral_constraint(clause)
+    low = clause.lower()
+    # Suppress duplicate use-X-for-Y when a decision already covers this clause.
+    skip_use_for_rule = False
+    captured_decision = False
 
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    # Also consider whole prompt as one line if short
-    candidates = lines if lines else [text]
-    if text not in candidates and len(text) < 500:
-        candidates.append(text)
-
-    for line in candidates:
-        low = line.lower()
-
-        # Explicit remember / decided
+    if not ephemeral:
         for pat in DECISION_PATTERNS:
-            m = pat.search(line)
+            m = pat.search(clause)
             if m:
                 desc = (m.group(1) or "").strip().rstrip(".")
                 reason = ""
                 if m.lastindex and m.lastindex >= 2 and m.group(2):
                     reason = m.group(2).strip().rstrip(".")
-                # "because" elsewhere (same line / after meta strip)
                 if not reason and " because " in low:
-                    parts = re.split(r"(?i)\sbecause\s+", line, maxsplit=1)
+                    parts = re.split(r"(?i)\sbecause\s+", clause, maxsplit=1)
                     if len(parts) == 2:
                         desc = _DECIDED_PREFIX_RE.sub("", parts[0]).strip()
                         reason = parts[1].strip().rstrip(".")
                 desc, reason = _normalize_decision_parts(desc, reason)
                 if len(desc) < 8:
                     continue
-                # Bare "Remember this: …" is a capture cue, not a decision body.
                 if re.match(r"(?i)^remember\b", desc):
                     continue
                 conf = "high"
                 if low.startswith("maybe") or "might" in low or "perhaps" in low:
                     conf = "low"
-                evidence = line[:400]
+                evidence = clause[:400]
                 d = Decision(
                     id=new_id("dec"),
                     description=desc,
@@ -724,15 +811,15 @@ def extract_from_prompt(prompt: str, project_id: str) -> Dict[str, List[Any]]:
                     fingerprint=content_fingerprint(desc),
                 )
                 found["decisions"].append(d)
-                # Also create remind-rule for "always/never/from now on"
-                if re.search(r"(?i)\b(from now on|always|never)\b", line):
+                captured_decision = True
+                skip_use_for_rule = True
+                if re.search(r"(?i)\b(from now on|always|never)\b", clause):
                     enf = "remind"
                     path_deny: List[str] = []
                     bash_deny: List[str] = []
                     tool_match: List[str] = []
-                    if re.search(r"(?i)\bnever\b", line):
-                        # try to extract path-ish tokens
-                        for tok in re.findall(r"[`'\"]([^`'\"]+)[`'\"]", line):
+                    if re.search(r"(?i)\bnever\b", clause):
+                        for tok in re.findall(r"[`'\"]([^`'\"]+)[`'\"]", clause):
                             if "/" in tok or tok.endswith((".py", ".ts", ".js", ".go")):
                                 path_deny.append(tok)
                                 tool_match = ["Write", "Edit"]
@@ -747,25 +834,53 @@ def extract_from_prompt(prompt: str, project_id: str) -> Dict[str, List[Any]]:
                         path_deny_substrings=path_deny,
                         bash_deny_substrings=bash_deny,
                         tool_match=tool_match,
-                        evidence=[line[:400]],
+                        evidence=[clause[:400]],
                         fingerprint=content_fingerprint(desc),
                         confidence=conf,
                     )
                     found["rules"].append(r)
                 break
 
+    if not ephemeral:
         for pat in RULE_PATTERNS:
-            m = pat.search(line)
+            m = pat.search(clause)
             if m:
+                # use-X-for-Y duplicates decided/always clauses; never suppress path-deny.
+                if skip_use_for_rule and pat is _USE_FOR_RULE_RE:
+                    continue
+                # use-for pattern's group(2) is the purpose phrase, not an until-clause.
+                if pat is _USE_FOR_RULE_RE:
+                    if captured_decision:
+                        continue
+                    instruction = clause.strip().rstrip(".")
+                    r = Rule(
+                        id=new_id("rule"),
+                        instruction=instruction,
+                        reason="explicit restriction",
+                        category="permanent",
+                        source="user_prompt",
+                        enforcement="remind",
+                        path_deny_substrings=[],
+                        tool_match=[],
+                        evidence=[clause[:400]],
+                        fingerprint=content_fingerprint(instruction),
+                        confidence="high",
+                    )
+                    found["rules"].append(r)
+                    break
                 target = (m.group(1) or "").strip().rstrip(".")
                 until = (m.group(2) if m.lastindex and m.lastindex >= 2 else "") or ""
                 until = until.strip().rstrip(".")
-                instruction = line.strip().rstrip(".")
+                if _until_is_ephemeral(until):
+                    continue
+                if not until and _BARE_RESTRICT_TARGET_RE.search(target):
+                    if not _PATHISH_RE.search(target):
+                        continue
+                instruction = clause.strip().rstrip(".")
                 expiration = None
                 category = "permanent"
                 if until:
                     category = "conditional"
-                    # Heuristic expiration
                     if re.search(r"(?i)merg", until):
                         expiration = {
                             "type": "git_branch_merged",
@@ -774,16 +889,19 @@ def extract_from_prompt(prompt: str, project_id: str) -> Dict[str, List[Any]]:
                             "condition_text": until,
                         }
                     elif re.search(r"(?i)exist|creat|add", until):
-                        expiration = {"type": "file_exists", "path": target.split()[0], "condition_text": until}
+                        expiration = {
+                            "type": "file_exists",
+                            "path": target.split()[0],
+                            "condition_text": until,
+                        }
                     else:
                         expiration = {"type": "manual_review", "condition_text": until}
 
-                path_deny = []
+                path_deny: List[str] = []
                 tool_match = ["Write", "Edit"]
-                # Extract path-like
                 for tok in re.findall(r"(?:[\w.-]+/)+[\w.-]+", target):
                     path_deny.append(tok)
-                for tok in re.findall(r"[`'\"]([^`'\"]+)[`'\"]", line):
+                for tok in re.findall(r"[`'\"]([^`'\"]+)[`'\"]", clause):
                     path_deny.append(tok)
 
                 r = Rule(
@@ -794,21 +912,29 @@ def extract_from_prompt(prompt: str, project_id: str) -> Dict[str, List[Any]]:
                     scope="directory" if path_deny else "project",
                     scope_path=path_deny[0] if path_deny else "",
                     expiration=expiration,
-                    enforcement="block" if path_deny or re.search(r"(?i)\bdo not\b|\bnever\b|\bleave\b", line) else "remind",
+                    enforcement=(
+                        "block"
+                        if path_deny or re.search(r"(?i)\bdo not\b|\bnever\b|\bleave\b", clause)
+                        else "remind"
+                    ),
                     path_deny_substrings=path_deny,
                     tool_match=tool_match if path_deny else [],
-                    evidence=[line[:400]],
+                    evidence=[clause[:400]],
                     fingerprint=content_fingerprint(instruction),
                     confidence="high",
                 )
                 found["rules"].append(r)
                 break
 
+    if not _is_example_or_quoted_demo(clause):
         for pat in CORRECTION_PATTERNS:
-            m = pat.search(line)
+            m = pat.search(clause)
             if m:
                 fix = (m.group(1) or "").strip().rstrip(".")
-                wrong = (m.group(2) if m.lastindex and m.lastindex >= 2 and m.group(2) else "") or ""
+                wrong = (
+                    (m.group(2) if m.lastindex and m.lastindex >= 2 and m.group(2) else "")
+                    or ""
+                )
                 f = Failure(
                     id=new_id("fail"),
                     what_failed=wrong or "incorrect approach",
@@ -820,6 +946,29 @@ def extract_from_prompt(prompt: str, project_id: str) -> Dict[str, List[Any]]:
                 )
                 found["failures"].append(f)
                 break
+
+
+def extract_from_prompt(prompt: str, project_id: str) -> Dict[str, List[Any]]:
+    """Heuristic high-confidence extraction. Never invent authors/reasons."""
+    text = redact_text(prompt.strip())
+    found: Dict[str, List[Any]] = {"decisions": [], "rules": [], "failures": []}
+    if not text or contains_secret(prompt) and "[REDACTED" not in text:
+        # still allow redacted
+        pass
+
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    # Prefer line-level candidates. Joining a multiline audit prompt into one
+    # blob falsely matched temporary "do not edit…" lines as durable rules.
+    if len(lines) <= 1:
+        candidates = lines if lines else [text]
+    else:
+        candidates = lines
+
+    for line in candidates:
+        if _is_example_or_quoted_demo(line):
+            continue
+        for clause in _split_instruction_clauses(line):
+            _extract_from_clause(clause, project_id, found)
 
     return found
 
